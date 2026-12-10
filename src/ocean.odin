@@ -15,23 +15,30 @@ GLOBALS : ^astro.Engine_Globals
 SPECTRUM_TEXTURE_SIZE :: 256 
 DOMAIN_GRAPH_EXTENT :: vk.Extent3D{SPECTRUM_TEXTURE_SIZE, SPECTRUM_TEXTURE_SIZE, 1}
 
-OCEAN_PLANE_SIZE :: 1024
+OCEAN_PLANE_SIZE :: 2048
 OCEAN_PATCH_SIZE :: SPECTRUM_TEXTURE_SIZE 
-OCEAN_VERTEX_DENSITY :: 1
+OCEAN_VERTEX_DENSITY ::  0.5
 OCEAN_SPECTRUMS :: 4
 TEXTURES :: 4
-Ocean :: struct {
 
+
+
+
+Ocean :: struct {
     plane_size: u32,
     plane_size2: u32,
 
     ocean_material: astro.Material_Shader,
     ocean_material_data: astro.Material_Instance,
+    ocean_mesh: Ocean_Mesh,
     mesh_idx: i32,
     node_idx: i32,
     ocean_data: ^Ocean_Data,
     scene_data: ^astro.GPU_Scene_Data,
-    plane_transform: la.Matrix4f32,
+    plane_transform: astro.Transform,
+    ocean_matrix: la.Matrix4f32,
+    plane_spoke_arc: f32,
+
     compute_data: Ocean_Compute,
     render_pipeline: astro.Shader_Pipeline,
     debug_render_pipeline: astro.Shader_Pipeline,
@@ -45,6 +52,7 @@ Ocean_Compute :: struct {
     textures: [TEXTURES]astro.Texture_Reference, 
     image_allocations: [TEXTURES]astro.Allocated_Image,
 }
+
 
 
 Ocean_Data :: struct {
@@ -114,14 +122,10 @@ game_init :: proc(scene: ^astro.Scene, engine: ^astro.Engine) ->(ok: bool,) {
     ocean.compute_data.image_allocations[2] = astro.create_image_default(engine, DOMAIN_GRAPH_EXTENT, .R32G32B32A32_SFLOAT, image_usages, layers = OCEAN_SPECTRUMS) or_return
     ocean.compute_data.image_allocations[3] = astro.create_image_default(engine, DOMAIN_GRAPH_EXTENT, .R32G32_SFLOAT, image_usages, layers = OCEAN_SPECTRUMS) or_return
 
-
-
-
     ocean.compute_data.textures[0] = astro.memory_manager_register_texture(ocean.compute_data.image_allocations[0]) or_return
     ocean.compute_data.textures[1] = astro.memory_manager_register_texture(ocean.compute_data.image_allocations[1]) or_return
     ocean.compute_data.textures[2] = astro.memory_manager_register_texture(ocean.compute_data.image_allocations[2]) or_return
     ocean.compute_data.textures[3] = astro.memory_manager_register_texture(ocean.compute_data.image_allocations[3]) or_return
-
 
     builder: astro.Compute_Pipeline_Builder
     astro.compute_pipeline_builder_init(&builder, &engine.memory_manager, engine.vk_device)
@@ -138,22 +142,24 @@ game_init :: proc(scene: ^astro.Scene, engine: ^astro.Engine) ->(ok: bool,) {
     builder2: astro.Graphics_Pipeline_Builder
     astro.graphics_pipeline_builder_init(&builder2, &engine.memory_manager, engine.vk_device)
     astro.graphics_pipeline_builder_set_shaders(&builder2, astro.Render_Shaders{vertex = vertex, fragment = fragment})
-    astro.pipeline_builder_bind_uniform_ptr(&builder2, &ocean.scene_data, "scene_data")
+    astro.pipeline_builder_bind_uniform_ptr(&builder2, &scene.scene_gpu_data, "scene_data")
     astro.pipeline_builder_bind_existing_uniform_ptr(&builder2, &ocean.ocean_data, ocean_data, "ocean_data")
     astro.pipeline_builder_bind_existing_uniform_ptr(&builder2, &ocean.compute_data.spectrum_params, spectrum_params, "params")
     astro.graphics_pipeline_builder_set_input_topology(&builder2, .TRIANGLE_LIST)
     astro.graphics_pipeline_builder_set_polygon_mode(&builder2, .FILL)
     astro.graphics_pipeline_builder_set_cull_mode(&builder2, vk.CullModeFlags_NONE, .CLOCKWISE)
     astro.graphics_pipeline_builder_set_multisampling_none(&builder2)
-    astro.graphics_pipeline_builder_disable_blending(&builder2)
+    // astro.graphics_pipeline_builder_disable_blending(&builder2)
+    astro.graphics_pipeline_builder_enable_blending_alphablend(&builder2)
+    // astro.graphics_pipeline_builder_enable_blending(&builder2, .SRC_ALPHA, .ONE_MINUS_SRC_ALPHA, 
     astro.graphics_pipeline_builder_enable_depth_test(&builder2, true, .GREATER_OR_EQUAL)
     astro.graphics_pipeline_builder_set_color_attachment_format(&builder2, engine.draw_image.image_format)
     astro.graphics_pipeline_builder_set_depth_attachment_format(&builder2, engine.depth_image.image_format)
     ocean.render_pipeline = astro.graphics_pipeline_builder_build(&builder2, engine) or_return
 
-    ocean.mesh_idx = i32(astro.generate_plane(engine, &scene.meshes, OCEAN_PLANE_SIZE, OCEAN_PLANE_SIZE, OCEAN_VERTEX_DENSITY, OCEAN_PATCH_SIZE, OCEAN_PATCH_SIZE) or_return)
+
+     ocean_mesh_init(&ocean.ocean_mesh, engine, 3, 10, 5, 3) or_return
     // The world is Z-up with +Y forward and the plane is generated in XY, so just center it in X in front of the camera.
-    ocean.plane_transform = la.matrix4_translate_f32({-OCEAN_PLANE_SIZE / 2, -OCEAN_PLANE_SIZE / 2, 0})
 
     ocean.ocean_data.spectrums = ocean.spectrums 
     ocean.ocean_data.tile_time = 256.0 
@@ -184,10 +190,11 @@ game_init :: proc(scene: ^astro.Scene, engine: ^astro.Engine) ->(ok: bool,) {
 
     ocean.compute_data.spectrum_params.jacobian_modifier = 1.0 
 
-
-
     return true
 }
+
+
+
 
 game_update_keys :: proc(scene: ^astro.Scene, engine: ^astro.Engine, delta_time: f32) {
     ocean: ^Ocean = cast(^Ocean)scene.scene_data_ptr
@@ -238,6 +245,7 @@ game_update_keys :: proc(scene: ^astro.Scene, engine: ^astro.Engine, delta_time:
         if astro.is_mouse_pressed(.RIGHT) {
             astro.camera_add_rotation(&scene.camera, {-GLOBALS.input.mouse_delta.y,  -GLOBALS.input.mouse_delta.x, 0} * speed) 
         }
+        
 }
 @(export)
 game_update :: proc(scene: ^astro.Scene, engine: ^astro.Engine, delta_time: f32) ->(ok: bool,) {
@@ -248,7 +256,6 @@ game_update :: proc(scene: ^astro.Scene, engine: ^astro.Engine, delta_time: f32)
     if !ocean.paused {
         ocean_data.time += delta_time 
     }
-    ocean.scene_data^ = engine.scene_data
     
     return true
 }
@@ -344,16 +351,23 @@ game_render :: proc(scene: ^astro.Scene, engine: ^astro.Engine, cmd: vk.CommandB
     mesh := &scene.meshes[ocean.mesh_idx]
 
     astro.shader_pipeline_bind(&ocean.render_pipeline, cmd, engine)
+    // ocean_z_rotation := astro.quaternion_get_euler_z(scene.camera.rotation)
+    // ocean_z_rotation = math.round_f32(ocean_z_rotation / ocean.plane_spoke_arc) * ocean.plane_spoke_arc
+    // astro.transform_set_rotation_radians(&ocean.plane_transform, {0, 0, ocean_z_rotation})
+    // cam_mtx := astro.transform_get_matrix(la.Vector3f32{scene.camera.position.x, scene.camera.position.y, 0}, la.quaternion_from_euler_angles_f32(0.0, 0.0, 0.0, astro.AXIS_FORMAT), la.Vector3f32{1.0,1.0,1.0})
+    
 
-    push_constants := astro.GPU_Draw_Push_Constants {
-        world_matrix = ocean.plane_transform,
-        vertex_buffer = mesh.mesh_buffers.vertex_buffer_address,
-    }
-    vk.CmdPushConstants(cmd, ocean.render_pipeline.pipeline_layout.vk_layout, {.VERTEX}, 0, size_of(astro.GPU_Draw_Push_Constants), &push_constants)
-    vk.CmdBindIndexBuffer(cmd, mesh.mesh_buffers.index_buffer.buffer, 0, .UINT32)
-    for surface in mesh.surfaces {
-        vk.CmdDrawIndexed(cmd, surface.count, 1, surface.start_index, 0, 0)
-    }
+    //
+    // push_constants := astro.GPU_Draw_Push_Constants {
+    //     world_matrix = astro.transform_get_matrix(&ocean.plane_transform),
+    //     vertex_buffer = mesh.mesh_buffers.vertex_buffer_address,
+    // }
+    // vk.CmdPushConstants(cmd, ocean.render_pipeline.pipeline_layout.vk_layout, {.VERTEX}, 0, size_of(astro.GPU_Draw_Push_Constants), &push_constants)
+    // vk.CmdBindIndexBuffer(cmd, mesh.mesh_buffers.index_buffer.buffer, 0, .UINT32)
+    // for surface in mesh.surfaces {
+    //     vk.CmdDrawIndexed(cmd, surface.count, 1, surface.start_index, 0, 0)
+    // }
+    ocean_mesh_draw(&ocean.ocean_mesh, scene, engine, cmd)
     return true
 }
 
@@ -442,6 +456,7 @@ game_build_pipelines :: proc(scene: ^astro.Scene, engine: ^astro.Engine) -> (ok:
 
 @(export)
 game_reload :: proc(scene: ^astro.Scene, engine: ^astro.Engine, globals: ^astro.Engine_Globals) -> (ok: bool,){
+    ocean: ^Ocean = cast(^Ocean)scene.scene_data_ptr
     vk.load_proc_addresses_global(globals.vk_proc_address)
     vk.load_proc_addresses(globals.vk_instance)
     im.SetCurrentContext(globals.imgui_context)
@@ -456,8 +471,9 @@ game_reload :: proc(scene: ^astro.Scene, engine: ^astro.Engine, globals: ^astro.
 game_deinit :: proc(scene: ^astro.Scene, engine: ^astro.Engine) ->(ok:bool,){
     
     log.infof("Called deinit")  
-
     ocean := cast(^Ocean)scene.scene_data_ptr
+
+    ocean_mesh_deinit(&ocean.ocean_mesh)
     astro.compute_pipelines_destroy(ocean.compute_data.pipelines)
 
     free(scene.scene_data_ptr)
