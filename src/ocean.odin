@@ -21,15 +21,10 @@ OCEAN_VERTEX_DENSITY ::  0.5
 OCEAN_SPECTRUMS :: 4
 TEXTURES :: 4
 
-
-
-
 Ocean :: struct {
     plane_size: u32,
     plane_size2: u32,
 
-    ocean_material: astro.Material_Shader,
-    ocean_material_data: astro.Material_Instance,
     ocean_mesh: Ocean_Mesh,
     mesh_idx: i32,
     node_idx: i32,
@@ -45,6 +40,8 @@ Ocean :: struct {
     spectrums: u32,
     spectrum_initialized: bool,
     paused: bool, 
+    
+    background: Background,
 }
 Ocean_Compute :: struct {
     pipelines: map[string]astro.Shader_Pipeline,
@@ -90,6 +87,15 @@ Spectrum_Parameters :: struct {
     toggle:b32,
     jacobian_modifier: f32,
 }
+Background :: struct {
+    push_constants: Background_Push_Constants,
+    pipeline: astro.Shader_Pipeline,
+}
+Background_Push_Constants :: struct {
+    fov_extent: [4]f32,
+    camera_pitch: f32,
+    h_fov: f32,
+};
 
 @(export)
 game_init :: proc(scene: ^astro.Scene, engine: ^astro.Engine) ->(ok: bool,) {
@@ -97,6 +103,8 @@ game_init :: proc(scene: ^astro.Scene, engine: ^astro.Engine) ->(ok: bool,) {
     scene.scene_data_ptr = rawptr(new(Ocean))
     ocean := cast(^Ocean)scene.scene_data_ptr
     ocean.spectrums = OCEAN_SPECTRUMS
+
+    astro.load_gltf_meshes(engine, "game/assets/dinghy.glbn", &engine.scene.meshes)
 
     fragment, has_fragment := astro.shader_manager_get_shader(&engine.shader_manager, "game/ocean/ocean.frag")
     vertex, has_vertex := astro.shader_manager_get_shader(&engine.shader_manager, "game/ocean/ocean.vert")
@@ -115,12 +123,12 @@ game_init :: proc(scene: ^astro.Scene, engine: ^astro.Engine) ->(ok: bool,) {
         .COLOR_ATTACHMENT
     }
     //Initial Spectrum Texture
-    ocean.compute_data.image_allocations[0] = astro.create_image_default(engine, DOMAIN_GRAPH_EXTENT, .R16G16B16A16_SFLOAT, image_usages, layers = OCEAN_SPECTRUMS) or_return
+    ocean.compute_data.image_allocations[0] = astro.create_image_default(DOMAIN_GRAPH_EXTENT, .R16G16B16A16_SFLOAT, image_usages, layers = OCEAN_SPECTRUMS) or_return
     //Spectrum Texture
-    ocean.compute_data.image_allocations[1] = astro.create_image_default(engine, DOMAIN_GRAPH_EXTENT, .R32G32B32A32_SFLOAT, image_usages, layers = OCEAN_SPECTRUMS * 2) or_return
+    ocean.compute_data.image_allocations[1] = astro.create_image_default(DOMAIN_GRAPH_EXTENT, .R32G32B32A32_SFLOAT, image_usages, layers = OCEAN_SPECTRUMS * 2) or_return
     //Displacement Texture
-    ocean.compute_data.image_allocations[2] = astro.create_image_default(engine, DOMAIN_GRAPH_EXTENT, .R32G32B32A32_SFLOAT, image_usages, layers = OCEAN_SPECTRUMS) or_return
-    ocean.compute_data.image_allocations[3] = astro.create_image_default(engine, DOMAIN_GRAPH_EXTENT, .R32G32_SFLOAT, image_usages, layers = OCEAN_SPECTRUMS) or_return
+    ocean.compute_data.image_allocations[2] = astro.create_image_default(DOMAIN_GRAPH_EXTENT, .R32G32B32A32_SFLOAT, image_usages, layers = OCEAN_SPECTRUMS) or_return
+    ocean.compute_data.image_allocations[3] = astro.create_image_default(DOMAIN_GRAPH_EXTENT, .R32G32_SFLOAT, image_usages, layers = OCEAN_SPECTRUMS) or_return
 
     ocean.compute_data.textures[0] = astro.memory_manager_register_texture(ocean.compute_data.image_allocations[0]) or_return
     ocean.compute_data.textures[1] = astro.memory_manager_register_texture(ocean.compute_data.image_allocations[1]) or_return
@@ -153,8 +161,8 @@ game_init :: proc(scene: ^astro.Scene, engine: ^astro.Engine) ->(ok: bool,) {
     astro.graphics_pipeline_builder_enable_blending_alphablend(&builder2)
     // astro.graphics_pipeline_builder_enable_blending(&builder2, .SRC_ALPHA, .ONE_MINUS_SRC_ALPHA, 
     astro.graphics_pipeline_builder_enable_depth_test(&builder2, true, .GREATER_OR_EQUAL)
-    astro.graphics_pipeline_builder_set_color_attachment_format(&builder2, engine.draw_image.image_format)
-    astro.graphics_pipeline_builder_set_depth_attachment_format(&builder2, engine.depth_image.image_format)
+    astro.graphics_pipeline_builder_set_color_attachment_format(&builder2, GLOBALS.renderer.draw_image.image_format)
+    astro.graphics_pipeline_builder_set_depth_attachment_format(&builder2, GLOBALS.renderer.depth_image.image_format)
     ocean.render_pipeline = astro.graphics_pipeline_builder_build(&builder2, engine) or_return
 
 
@@ -189,6 +197,8 @@ game_init :: proc(scene: ^astro.Scene, engine: ^astro.Engine) ->(ok: bool,) {
     ocean.compute_data.spectrum_params.wind_angle = 180
 
     ocean.compute_data.spectrum_params.jacobian_modifier = 1.0 
+    init_background(engine)
+    astro.renderer_register_callback(.COMPUTE, 1, compute_background)
 
     return true
 }
@@ -259,6 +269,7 @@ game_update :: proc(scene: ^astro.Scene, engine: ^astro.Engine, delta_time: f32)
     
     return true
 }
+
 
 @(export)
 game_draw :: proc(scene: ^astro.Scene, engine: ^astro.Engine, cmd: vk.CommandBuffer) -> (ok: bool,){
@@ -479,3 +490,48 @@ game_deinit :: proc(scene: ^astro.Scene, engine: ^astro.Engine) ->(ok:bool,){
     free(scene.scene_data_ptr)
     return true
 }
+
+compute_background :: proc(engine:^astro.Engine, ctx: ^astro.Render_Context) {
+    ocean: ^Ocean = cast(^Ocean)engine.scene.scene_data_ptr
+    pc:= &ocean.background.push_constants
+    camera:= &engine.scene.camera
+    pc.camera_pitch = la.pitch_from_quaternion(camera.rotation)
+    pc.h_fov = camera.h_fov
+    pc.fov_extent = {camera.h_fov, camera.v_fov, f32(GLOBALS.renderer.draw_extent.height), f32(GLOBALS.renderer.draw_extent.height)}
+    astro.image_barrier(ctx.cmd, .SHADER_WRITE, .COMPUTE_SHADER, ctx.draw_image^)
+
+    //FFT
+    astro.shader_pipeline_bind(&ocean.background.pipeline, ctx.cmd, engine)
+    vk.CmdDispatch(
+        ctx.cmd,
+        u32(math.ceil_f32(f32(GLOBALS.renderer.draw_extent.width) / 16)), u32(math.ceil_f32(f32(GLOBALS.renderer.draw_extent.height) / 16)), 1,
+    )
+    astro.image_barrier(ctx.cmd, .SHADER_READ, .COMPUTE_SHADER, ctx.draw_image^)
+
+
+}
+
+
+init_background :: proc(self: ^astro.Engine) -> (ok: bool) {
+
+    ocean: ^Ocean = cast(^Ocean)self.scene.scene_data_ptr
+    sky, has_sky := astro.shader_manager_get_shader(&self.shader_manager, "game/background.comp")
+    if !has_sky {
+        return false
+    }
+    renderer:= &self.renderer
+
+    builder: astro.Compute_Pipeline_Builder
+    astro.compute_pipeline_builder_init(&builder, &self.memory_manager, self.vk_device)
+
+    astro.compute_pipeline_builder_set_shader(&builder, sky)
+    alloc_info := astro.memory_manager_register_texture(renderer.draw_image) or_return
+    astro.pipeline_builder_bind_image(&builder, alloc_info, "background")
+    astro.pipeline_builder_bind_push_constants(&builder, &ocean.background.push_constants, {.COMPUTE})
+    ocean.background.pipeline = astro.compute_pipeline_builder_build(&builder, self) or_return
+
+
+
+    return true
+}
+
